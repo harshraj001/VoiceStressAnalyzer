@@ -1,16 +1,15 @@
-import type { Express, Request, Response } from "express";
+import type { Express } from "express";
 import { createServer, type Server } from "http";
-import { storage } from "./storage";
-import { insertStressAnalysisSchema, insertChatMessageSchema } from "@shared/schema";
+import { insertStressAnalysisSchema } from "@shared/schema";
 import multer from "multer";
 import { z } from "zod";
-import fetch from "node-fetch";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { AssemblyAI } from "assemblyai";
 import dotenv from "dotenv";
 import fs from "fs";
-import { Readable } from "stream";
+import os from "os";
 import path from "path";
+import { rateLimit } from "express-rate-limit";
 import { extractAudioFeatures } from "./audioAnalysis";
 
 // Load environment variables from .env file
@@ -24,21 +23,40 @@ const upload = multer({
   } 
 });
 
+const MAX_MESSAGE = 4000;
+
+// A message that is safe to show to the visitor, with the status to send.
+class VisitorError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+// Both routes use a paid service, so one visitor cannot use it all up.
+const limit = (max: number) =>
+  rateLimit({
+    windowMs: 10 * 60 * 1000,
+    limit: max,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    message: { error: "Too many requests. Please try again in a few minutes." },
+  });
+
 export async function registerRoutes(app: Express): Promise<Server> {
   // Create HTTP server
   const httpServer = createServer(app);
 
   // POST /api/chat - Send message to Gemini and get response
-  app.post("/api/chat", async (req, res) => {
+  app.post("/api/chat", limit(40), async (req, res) => {
     try {
       const { message } = req.body;
       
       if (!message || typeof message !== 'string') {
         return res.status(400).json({ error: 'Message is required' });
       }
-
-      console.log(`Received chat request with message: "${message}"`);
-      console.log(`GEMINI_API_KEY available: ${Boolean(process.env.GEMINI_API_KEY)}`);
+      if (message.length > MAX_MESSAGE) {
+        return res.status(400).json({ error: `Please keep a message under ${MAX_MESSAGE} characters` });
+      }
       
       // Use Gemini API with provided API key
       if (process.env.GEMINI_API_KEY) {
@@ -67,7 +85,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
   
   // POST /api/analyze-voice - Analyze voice recording
-  app.post("/api/analyze-voice", upload.single('audio'), async (req, res) => {
+  app.post("/api/analyze-voice", limit(10), upload.single('audio'), async (req, res) => {
     try {
       // Check if file was uploaded
       if (!req.file) {
@@ -77,25 +95,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Get the audio file buffer
       const audioBuffer = req.file.buffer;
       
-      if (process.env.ASSEMBLYAI_API_KEY) {
-        try {
-          // Use real AssemblyAI analysis
-          const analysisResult = await analyzeVoiceWithAssemblyAI(audioBuffer);
-          return res.json(analysisResult);
-        } catch (apiError) {
-          console.error("Error using AssemblyAI:", apiError);
-          // Fallback to simulated analysis if API call fails
-          const fallbackResult = await simulateVoiceAnalysis(audioBuffer);
-          return res.json(fallbackResult);
-        }
-      } else {
-        // Fallback if no API key is provided
-        const fallbackResult = await simulateVoiceAnalysis(audioBuffer);
-        return res.json(fallbackResult);
-      }
+      // Without a real analysis there is no result. A made-up number would look
+      // like a real one to somebody who worries about their stress.
+      return res.json(await analyzeVoiceWithAssemblyAI(audioBuffer));
     } catch (error) {
+      if (error instanceof VisitorError) {
+        return res.status(error.status).json({ error: error.message });
+      }
       console.error("Error in voice analysis API:", error);
-      return res.status(500).json({ error: "Failed to analyze voice recording" });
+      return res.status(502).json({ error: "The recording could not be analyzed. Please try again." });
     }
   });
 
@@ -110,7 +118,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       return res.status(201).json({ message: "Stress analysis saved successfully" });
     } catch (error) {
       if (error instanceof z.ZodError) {
-        return res.status(400).json({ error: error.errors });
+        return res.status(400).json({ error: error.issues });
       }
       return res.status(500).json({ error: "Failed to save stress analysis" });
     }
@@ -149,14 +157,12 @@ async function getGeminiResponse(message: string): Promise<string> {
   }
 
   try {
-    console.log(`Initializing Gemini AI with API key: ${apiKey.substring(0, 4)}...`);
-    
     // Initialize the Gemini API
     const genAI = new GoogleGenerativeAI(apiKey);
     
-    // Try to use gemini-1.0-pro if 1.5-flash fails (providing fallback options)
     console.log("Creating generative model instance...");
-    let modelName = "gemini-1.5-flash";
+    const mainModel = process.env.GEMINI_MODEL || "gemini-flash-latest";
+    let modelName = mainModel;
     try {
       // First try with the preferred model
       const model = genAI.getGenerativeModel({
@@ -193,7 +199,6 @@ async function getGeminiResponse(message: string): Promise<string> {
       });
       
       // Send the user's message with timeout protection
-      console.log("Sending message to Gemini API:", message);
       const result = await promiseWithTimeout(
         chatSession.sendMessage(message), 
         15000, // 15 seconds timeout
@@ -201,16 +206,15 @@ async function getGeminiResponse(message: string): Promise<string> {
       );
       
       const response = result.response.text();
-      console.log("Gemini API response:", response);
       return response;
       
     } catch (modelError) {
       // If the first model fails, try with a fallback model
       console.error(`Error with ${modelName} model:`, modelError);
       
-      if (modelName === "gemini-1.5-flash") {
-        console.log("Trying with fallback model gemini-pro...");
-        modelName = "gemini-pro";
+      if (modelName === mainModel) {
+        modelName = "gemini-flash-lite-latest";
+        console.log(`Trying with fallback model ${modelName}...`);
         
         const fallbackModel = genAI.getGenerativeModel({
           model: modelName,
@@ -224,7 +228,6 @@ async function getGeminiResponse(message: string): Promise<string> {
           },
         });
         
-        console.log("Sending message to fallback Gemini model:", message);
         const fallbackResult = await promiseWithTimeout(
           fallbackChatSession.sendMessage(message),
           10000, // 10 seconds timeout for fallback
@@ -232,7 +235,6 @@ async function getGeminiResponse(message: string): Promise<string> {
         );
         
         const fallbackResponse = fallbackResult.response.text();
-        console.log("Fallback Gemini API response:", fallbackResponse);
         return fallbackResponse;
       } else {
         // Both models failed, re-throw the error
@@ -276,22 +278,18 @@ async function simulateGeminiResponse(message: string): Promise<string> {
 async function analyzeVoiceWithAssemblyAI(audioBuffer: Buffer): Promise<any> {
   const apiKey = process.env.ASSEMBLYAI_API_KEY;
   if (!apiKey) {
-    throw new Error("AssemblyAI API key is not provided");
+    throw new VisitorError(503, "Voice analysis is not set up on this server. It needs an AssemblyAI key.");
   }
 
+  // The recording is somebody's voice: it goes into a private folder that is
+  // deleted at the end, also when something fails.
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "voiceease-"));
   try {
     console.log("Starting advanced voice analysis process with acoustic feature extraction...");
     console.log(`Audio buffer size: ${audioBuffer.length} bytes`);
     
-    // Create a temporary file to store the audio buffer
-    const tempDir = path.join(process.cwd(), 'temp');
-    if (!fs.existsSync(tempDir)) {
-      fs.mkdirSync(tempDir);
-    }
-    
-    const tempFilePath = path.join(tempDir, `recording-${Date.now()}.wav`);
+    const tempFilePath = path.join(tempDir, "recording.wav");
     fs.writeFileSync(tempFilePath, audioBuffer);
-    console.log(`Saved audio to temporary file: ${tempFilePath}`);
     
     // Direct audio feature extraction using Meyda
     console.log("Extracting acoustic features from audio using Meyda...");
@@ -318,17 +316,15 @@ async function analyzeVoiceWithAssemblyAI(audioBuffer: Buffer): Promise<any> {
     const transcript = await client.transcripts.transcribe(params);
     console.log(`Transcription completed! Transcript ID: ${transcript.id}`);
     
-    // Clean up the temporary file
-    try {
-      fs.unlinkSync(tempFilePath);
-      console.log(`Deleted temporary file: ${tempFilePath}`);
-    } catch (err) {
-      console.warn(`Failed to delete temporary file: ${tempFilePath}`, err);
+    if (transcript.status === "error") {
+      throw new Error(`Transcription failed: ${transcript.error}`);
     }
-    
+
     // Extract the transcript text
-    const text = transcript.text || "";
-    console.log("Transcript text:", text);
+    const text = (transcript.text || "").trim();
+    if (!text) {
+      throw new VisitorError(422, "No words could be heard. Please record again, closer to the microphone.");
+    }
     
     // Process sentiment analysis results
     const sentimentResults = transcript.sentiment_analysis_results || [];
@@ -355,9 +351,8 @@ async function analyzeVoiceWithAssemblyAI(audioBuffer: Buffer): Promise<any> {
     console.log(`Word count in transcript: ${wordCount} words`);
     
     // Get audio duration from the transcript
-    // Audio duration is in milliseconds, we'll convert to seconds and minutes
-    const audioLengthMs = transcript.audio_duration || 0;
-    console.log(`Raw audio duration from API: ${audioLengthMs}ms`);
+    // AssemblyAI gives it in seconds
+    const audioLengthMs = (transcript.audio_duration || 0) * 1000;
     
     // If duration is suspiciously short or missing, estimate based on word count
     // Average speaking rate is ~150 words per minute, so 1 word ≈ 0.4 seconds
@@ -536,67 +531,8 @@ async function analyzeVoiceWithAssemblyAI(audioBuffer: Buffer): Promise<any> {
       recommendations
     };
   } catch (error) {
-    console.error("Error in AssemblyAI voice analysis:", error);
     throw error;
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
   }
-}
-
-// Simulate voice analysis (placeholder for fallback)
-async function simulateVoiceAnalysis(audioBuffer: Buffer): Promise<any> {
-  // Generate realistic-looking result with random values
-  const voiceToneScore = Math.floor(Math.random() * 100) + 1; // 1-100 range
-  const speechPaceScore = Math.floor(Math.random() * 100) + 1; // 1-100 range
-  const voiceTremorScore = Math.floor(Math.random() * 100) + 1; // 1-100 range
-  const sentimentScore = Math.floor(Math.random() * 100) + 1; // 1-100 range
-  
-  // Calculate overall stress level (weighted average)
-  const stressLevel = Math.floor(
-    (voiceToneScore * 0.3) + 
-    (speechPaceScore * 0.25) + 
-    (voiceTremorScore * 0.2) + 
-    (sentimentScore * 0.25)
-  );
-  
-  // Generate labels based on scores
-  const getScoreLabel = (score: number, type: string): string => {
-    if (score < 30) return `Low ${type}`;
-    if (score < 70) return `Moderate ${type}`;
-    return `High ${type}`;
-  };
-  
-  // Generate recommendations based on stress level
-  const recommendations = [];
-  if (stressLevel > 70) {
-    recommendations.push(
-      "Try the 4-7-8 breathing technique: inhale for 4 seconds, hold for 7, exhale for 8",
-      "Consider a 10-minute break to reset your mind",
-      "Use progressive muscle relaxation to release physical tension"
-    );
-  } else if (stressLevel > 40) {
-    recommendations.push(
-      "Try the 4-7-8 breathing technique: inhale for 4 seconds, hold for 7, exhale for 8",
-      "Consider taking a short break to reset your mind",
-      "Listen to calming sounds or music to reduce tension"
-    );
-  } else {
-    recommendations.push(
-      "Continue practicing mindfulness regularly",
-      "Maintain your current stress management techniques",
-      "Schedule regular breaks throughout your day"
-    );
-  }
-  
-  return {
-    stressLevel,
-    voiceToneScore,
-    speechPaceScore,
-    voiceTremorScore,
-    sentimentScore,
-    voiceToneLabel: getScoreLabel(voiceToneScore, "tension"),
-    speechPaceLabel: getScoreLabel(speechPaceScore, "pace"),
-    voiceTremorLabel: getScoreLabel(voiceTremorScore, "tremor"),
-    sentimentLabel: getScoreLabel(sentimentScore, "negativity"),
-    transcript: "This is a simulated transcript of what would be returned from the speech-to-text service.",
-    recommendations
-  };
 }

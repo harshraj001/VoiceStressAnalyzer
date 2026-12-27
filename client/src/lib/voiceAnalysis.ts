@@ -54,21 +54,21 @@ export const analyzeVoice = async (audioBlob: Blob): Promise<StressAnalysisResul
     });
 
     if (!response.ok) {
-      throw new Error(`Error: ${response.status}`);
+      const answer = await response.json().catch(() => null);
+      throw new Error(answer?.error || "Failed to analyze voice. Please try again later.");
     }
 
     const analysisResult = await response.json();
     return mapApiResponseToResult(analysisResult);
   } catch (error) {
     console.error("Error analyzing voice:", error);
-    // Instead of returning fake data, throw the error to be handled by the UI
-    throw new Error("Failed to analyze voice. Please try again later.");
+    throw error instanceof Error ? error : new Error("Failed to analyze voice. Please try again later.");
   }
 };
 
 // Map API response to our internal format
 function mapApiResponseToResult(apiResponse: any): StressAnalysisResult {
-  const stressLevel = apiResponse.stressLevel || 50;
+  const stressLevel = apiResponse.stressLevel ?? 50;
   let stressCategory: StressLevel = StressLevel.MEDIUM;
   
   if (stressLevel < 40) stressCategory = StressLevel.LOW;
@@ -78,13 +78,13 @@ function mapApiResponseToResult(apiResponse: any): StressAnalysisResult {
     id: nanoid(),
     stressLevel: stressLevel,
     stressCategory: stressCategory,
-    voiceToneScore: apiResponse.voiceToneScore || 50,
+    voiceToneScore: apiResponse.voiceToneScore ?? 50,
     voiceToneLabel: getScoreLabel(apiResponse.voiceToneScore, "Voice Tone"),
-    speechPaceScore: apiResponse.speechPaceScore || 50,
+    speechPaceScore: apiResponse.speechPaceScore ?? 50,
     speechPaceLabel: getScoreLabel(apiResponse.speechPaceScore, "Speech Pace"),
-    voiceTremorScore: apiResponse.voiceTremorScore || 50,
+    voiceTremorScore: apiResponse.voiceTremorScore ?? 50,
     voiceTremorLabel: getScoreLabel(apiResponse.voiceTremorScore, "Voice Tremor"),
-    sentimentScore: apiResponse.sentimentScore || 50,
+    sentimentScore: apiResponse.sentimentScore ?? 50,
     sentimentLabel: getScoreLabel(apiResponse.sentimentScore, "Sentiment"),
     transcript: apiResponse.transcript || "",
     timestamp: new Date(),
@@ -98,7 +98,7 @@ function mapApiResponseToResult(apiResponse: any): StressAnalysisResult {
 
 // Generate labels based on score
 function getScoreLabel(score: number, type: string): string {
-  if (!score) return "Neutral";
+  if (score == null) return "Neutral";
   
   if (type === "Voice Tone") {
     if (score < 40) return "Calm";
