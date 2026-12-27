@@ -180,8 +180,12 @@ VoiceStressAnalyzer/
 3. Create a `.env` file in the root directory with your API keys:
    ```
    ASSEMBLYAI_API_KEY=your_assemblyai_api_key
-   GOOGLE_GENERATIVE_AI_KEY=your_gemini_api_key
+   GEMINI_API_KEY=your_gemini_api_key
    ```
+   Without the AssemblyAI key, the chat works but a voice cannot be analyzed. These are optional:
+   - `GEMINI_MODEL`: another Gemini model for the chat
+   - `PORT` and `HOST`: where the app listens. While developing, only your own computer can open it
+   - `TRUST_PROXY`: how many proxies are in front of the server, so that the limits count visitors
 
 4. Start the development server:
    ```bash

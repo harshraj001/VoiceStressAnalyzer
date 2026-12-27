@@ -220,7 +220,7 @@ export function ChatInterface({ onToggleMobileMenu }: ChatInterfaceProps) {
       // Add error message to chat
       const errorMessage: ChatMessage = {
         id: nanoid(),
-        content: "I had trouble processing your audio file. Please try a different file or recording directly.",
+        content: error instanceof Error ? error.message : "I had trouble processing your audio file. Please try a different file or recording directly.",
         isUserMessage: false,
         timestamp: new Date(),
       };
@@ -309,7 +309,7 @@ export function ChatInterface({ onToggleMobileMenu }: ChatInterfaceProps) {
       // Add error message to chat
       const errorMessage: ChatMessage = {
         id: nanoid(),
-        content: "I had trouble processing your recording. Please try again.",
+        content: error instanceof Error ? error.message : "I had trouble processing your recording. Please try again.",
         isUserMessage: false,
         timestamp: new Date(),
       };
